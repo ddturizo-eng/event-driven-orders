@@ -6,11 +6,14 @@ export class DomainError extends Error {
   }
 }
 
-/** Indica que los datos del comando para crear un pedido no son válidos. */
+/** Indica que los datos de un comando sobre el pedido no son válidos. */
 export class InvalidOrderError extends DomainError {}
 
 /** Indica que los eventos persistidos no permiten reconstruir un pedido válido. */
 export class InvalidOrderHistoryError extends DomainError {}
+
+/** Indica que el pedido no puede pasar al estado pedido desde su estado actual. */
+export class InvalidOrderTransitionError extends DomainError {}
 
 /** Representa un producto y la cantidad solicitada en un pedido. */
 export type OrderItem = Readonly<{
@@ -18,8 +21,27 @@ export type OrderItem = Readonly<{
   quantity: number;
 }>;
 
-/** Estado del ciclo de vida cubierto por el modelo actual de eventos. */
-export type OrderStatus = 'PENDING_INVENTORY';
+/** Estados del ciclo de vida cubiertos por el modelo actual de eventos. */
+export type OrderStatus =
+  | 'PENDING_INVENTORY'
+  | 'PENDING_PAYMENT'
+  | 'REJECTED';
+
+/** Motivos de negocio por los que Inventario puede rechazar una reserva. */
+export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
+
+const inventoryRejectionCodes = new Set<InventoryRejectionCode>([
+  'INSUFFICIENT_STOCK',
+  'UNKNOWN_SKU',
+]);
+
+/** Metadatos que comparten todos los eventos del pedido. */
+type EventMetadata = Readonly<{
+  eventId: string;
+  orderId: string;
+  version: number;
+  occurredAt: string;
+}>;
 
 /**
  * Registra que el módulo de Pedidos aceptó la solicitud de creación.
@@ -28,21 +50,54 @@ export type OrderStatus = 'PENDING_INVENTORY';
  * Este evento no implica que el inventario esté reservado ni que el pago esté
  * autorizado; ambos son pasos posteriores e independientes.
  */
-export type OrderPlaced = Readonly<{
-  type: 'OrderPlaced';
-  eventId: string;
-  orderId: string;
-  version: number;
-  occurredAt: string;
-  customerId: string;
-  items: readonly OrderItem[];
-}>;
+export type OrderPlaced = Readonly<
+  EventMetadata & {
+    type: 'OrderPlaced';
+    customerId: string;
+    items: readonly OrderItem[];
+  }
+>;
+
+/** Registra que Inventario reservó todas las unidades solicitadas. */
+export type InventoryReserved = Readonly<
+  EventMetadata & {
+    type: 'InventoryReserved';
+    reservationId: string;
+  }
+>;
+
+/**
+ * Registra que Inventario rechazó la reserva completa.
+ *
+ * @remarks
+ * En este caso no debe haber quedado reservado parcialmente ningún SKU.
+ */
+export type InventoryReservationRejected = Readonly<
+  EventMetadata & {
+    type: 'InventoryReservationRejected';
+    reasonCode: InventoryRejectionCode;
+  }
+>;
 
 /** Eventos de dominio que el agregado de Pedido soporta actualmente. */
-export type OrderEvent = OrderPlaced;
+export type OrderEvent =
+  | OrderPlaced
+  | InventoryReserved
+  | InventoryReservationRejected;
 
-type EventMetadataKeys = 'eventId' | 'orderId' | 'version' | 'occurredAt';
-type NewOrderEvent = Omit<OrderEvent, EventMetadataKeys>;
+/**
+ * Aplica `Omit` a cada miembro de la unión por separado.
+ *
+ * @remarks
+ * Un `Omit` normal sobre una unión conserva solo las propiedades comunes y
+ * pierde las propias de cada evento, como `customerId` o `reservationId`.
+ */
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+  ? Omit<T, K>
+  : never;
+
+/** Evento tal como lo construye un comando, antes de recibir sus metadatos. */
+type NewOrderEvent = DistributiveOmit<OrderEvent, keyof EventMetadata>;
 
 /** Dependencias que la aplicación proporciona para mantener determinista el dominio. */
 export type OrderDependencies = Readonly<{
@@ -57,10 +112,12 @@ export type PlaceOrderCommand = Readonly<{
   items: readonly OrderItem[];
 }>;
 
+/** Estado interno del pedido, derivado exclusivamente de sus eventos. */
 type OrderState = Readonly<{
   customerId: string;
   items: readonly OrderItem[];
   status: OrderStatus;
+  reservationId: string | null;
 }>;
 
 function assertValidPlaceOrder(command: PlaceOrderCommand): void {
@@ -117,6 +174,9 @@ function normalizeItems(items: readonly OrderItem[]): readonly OrderItem[] {
  * Mantengo este agregado independiente de persistencia y transporte para que
  * sus reglas se puedan entender y ejecutar sin infraestructura. Los eventos
  * nuevos quedan pendientes hasta que la capa de aplicación los guarde.
+ *
+ * Los comandos validan las reglas de negocio, `apply` solo muta el estado y
+ * `fromHistory` valida que el historial persistido esté bien formado.
  */
 export class OrderAggregate {
   private state: OrderState | null = null;
@@ -161,6 +221,10 @@ export class OrderAggregate {
    * @param history - Eventos persistidos y ordenados por versión del agregado.
    * @returns El agregado reconstruido, sin eventos pendientes.
    * @throws {InvalidOrderHistoryError} Si el identificador o la secuencia no son válidos.
+   *
+   * @remarks
+   * Aquí verifico la integridad del historial, no las reglas de negocio: un
+   * evento guardado es un hecho ocurrido y siempre debe poder reaplicarse.
    */
   static fromHistory(
     id: string,
@@ -172,13 +236,31 @@ export class OrderAggregate {
       throw new InvalidOrderHistoryError('Order ID is required');
     }
 
-    if (history.length === 0) {
-      throw new InvalidOrderHistoryError('Order history cannot be empty');
+    if (history[0]?.type !== 'OrderPlaced') {
+      throw new InvalidOrderHistoryError(
+        'Order history must begin with OrderPlaced',
+      );
     }
 
     const order = new OrderAggregate(orderId);
 
     for (const event of history) {
+      if (event.orderId !== orderId) {
+        throw new InvalidOrderHistoryError(
+          `Event order ID ${event.orderId} does not match ${orderId}`,
+        );
+      }
+
+      if (event.version !== order.currentVersion + 1) {
+        throw new InvalidOrderHistoryError(
+          `Expected event version ${order.currentVersion + 1}, received ${event.version}`,
+        );
+      }
+
+      if (event.type === 'OrderPlaced' && order.currentVersion !== 0) {
+        throw new InvalidOrderHistoryError('OrderPlaced can only appear once');
+      }
+
       order.apply(event);
     }
 
@@ -205,6 +287,60 @@ export class OrderAggregate {
     return this.requireState().items;
   }
 
+  /** Identificador de la reserva aceptada, o `null` si aún no hay una. */
+  get reservationId(): string | null {
+    return this.requireState().reservationId;
+  }
+
+  /**
+   * Registro en el pedido que Inventario reservó todas las unidades.
+   *
+   * @param reservationId - Identificador de la reserva creada por Inventario.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera respuesta de Inventario.
+   * @throws {InvalidOrderError} Si el identificador de la reserva está vacío.
+   */
+  registerInventoryReserved(
+    reservationId: string,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('PENDING_INVENTORY');
+
+    if (!reservationId.trim()) {
+      throw new InvalidOrderError('Reservation ID is required');
+    }
+
+    this.record(
+      {
+        type: 'InventoryReserved',
+        reservationId: reservationId.trim(),
+      },
+      dependencies,
+    );
+  }
+
+  /**
+   * Registro en el pedido que Inventario rechazó la reserva completa.
+   *
+   * @param reasonCode - Motivo de negocio devuelto por Inventario.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera respuesta de Inventario.
+   */
+  registerInventoryRejected(
+    reasonCode: InventoryRejectionCode,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('PENDING_INVENTORY');
+
+    this.record(
+      {
+        type: 'InventoryReservationRejected',
+        reasonCode,
+      },
+      dependencies,
+    );
+  }
+
   /**
    * Devuelve y limpia los eventos generados desde la creación o llamada anterior.
    *
@@ -218,7 +354,22 @@ export class OrderAggregate {
     return events;
   }
 
-  private record(event: NewOrderEvent, dependencies: OrderDependencies): void {
+  /** Impide ejecutar una transición si el pedido no está en el estado esperado. */
+  private ensureStatus(expected: OrderStatus): void {
+    const state = this.requireState();
+
+    if (state.status !== expected) {
+      throw new InvalidOrderTransitionError(
+        `Expected order status ${expected}, received ${state.status}`,
+      );
+    }
+  }
+
+  /** Completa los metadatos del evento, lo aplica y lo deja pendiente de guardar. */
+  private record(
+    event: NewOrderEvent,
+    dependencies: OrderDependencies,
+  ): void {
     const fullEvent: OrderEvent = {
       ...event,
       eventId: dependencies.newId(),
@@ -231,24 +382,19 @@ export class OrderAggregate {
     this.pendingEvents.push(fullEvent);
   }
 
+  /**
+   * Cambia el estado del agregado según el evento recibido.
+   *
+   * @remarks
+   * No valido reglas de negocio aquí, porque este método también reconstruye
+   * eventos históricos que ya ocurrieron.
+   */
   private apply(event: OrderEvent): void {
-    if (event.orderId !== this.id) {
-      throw new InvalidOrderHistoryError(
-        `Event order ID ${event.orderId} does not match aggregate ID ${this.id}`,
-      );
-    }
-
-    if (event.version !== this.currentVersion + 1) {
-      throw new InvalidOrderHistoryError(
-        `Expected event version ${this.currentVersion + 1}, received ${event.version}`,
-      );
-    }
-
     switch (event.type) {
-      case 'OrderPlaced':
-        if (this.state !== null) {
+      case 'OrderPlaced': {
+        if (this.state !== null || event.version !== 1) {
           throw new InvalidOrderHistoryError(
-            'OrderPlaced can only be applied once',
+            'OrderPlaced must be the first and only placement event',
           );
         }
 
@@ -256,8 +402,67 @@ export class OrderAggregate {
           customerId: event.customerId,
           items: normalizeItems(event.items),
           status: 'PENDING_INVENTORY',
+          reservationId: null,
         };
         break;
+      }
+
+      case 'InventoryReserved': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'PENDING_INVENTORY') {
+          throw new InvalidOrderHistoryError(
+            'Inventory can only be reserved while the order awaits inventory',
+          );
+        }
+
+        if (!event.reservationId.trim()) {
+          throw new InvalidOrderHistoryError(
+            'InventoryReserved requires a reservation ID',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'PENDING_PAYMENT',
+          reservationId: event.reservationId.trim(),
+        };
+        break;
+      }
+
+      case 'InventoryReservationRejected': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'PENDING_INVENTORY') {
+          throw new InvalidOrderHistoryError(
+            'Inventory can only be rejected while the order awaits inventory',
+          );
+        }
+
+        if (!inventoryRejectionCodes.has(event.reasonCode)) {
+          throw new InvalidOrderHistoryError(
+            'Inventory rejection event has an unknown reason code',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'REJECTED',
+        };
+        break;
+      }
     }
 
     this.currentVersion = event.version;
