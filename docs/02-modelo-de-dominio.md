@@ -88,22 +88,42 @@ Un resultado inválido de negocio (por ejemplo, inventario insuficiente) no es l
 | `OrderCancelled` | Pedidos | El pedido terminó cancelado luego de liberar la reserva. |
 | `OrderConfirmed` | Pedidos | Se cumplieron las condiciones para confirmar el pedido. |
 
+> **Estado actual:** `OrderRejected`, `OrderCancellationRequested`, `OrderCancelled` y `OrderConfirmed` no están implementados. El agregado registra directamente los resultados de Inventario y Pagos; el motivo está en [Estados y transiciones](#estados-y-transiciones).
+
 El evento de dominio debe expresar un hecho en pasado. No se llamará `PaymentShouldBeAuthorized` a un evento; eso sería una instrucción/comando.
 
 ## Estados y transiciones
 
-Propuesta del agregado `Order`:
+Transiciones implementadas en `OrderAggregate` (`src/orders/domain/order.aggregate.ts`):
 
-| Estado actual | Evidencia recibida | Nuevo estado | Acción que provoca |
-| --- | --- | --- | --- |
-| inexistente | solicitud válida | `PENDING_INVENTORY` | Registrar `OrderPlaced`; solicitar reserva. |
-| `PENDING_INVENTORY` | reserva aceptada | `PENDING_PAYMENT` | Registrar aceptación; solicitar autorización. |
-| `PENDING_INVENTORY` | reserva rechazada | `REJECTED` | Registrar `OrderRejected`; no solicitar pago. |
-| `PENDING_PAYMENT` | pago autorizado | `CONFIRMED` | Registrar `OrderConfirmed`. |
-| `PENDING_PAYMENT` | pago rechazado | `CANCELLATION_PENDING` | Registrar solicitud de cancelación; pedir liberar reserva. |
-| `CANCELLATION_PENDING` | reserva liberada | `CANCELLED` | Registrar `OrderCancelled`. |
+| Estado actual | Comando del agregado | Evento registrado | Nuevo estado | Paso siguiente (fuera del agregado) |
+| --- | --- | --- | --- | --- |
+| inexistente | `place` | `OrderPlaced` | `PENDING_INVENTORY` | Solicitar reserva. |
+| `PENDING_INVENTORY` | `registerInventoryReserved` | `InventoryReserved` | `PENDING_PAYMENT` | Solicitar autorización de pago. |
+| `PENDING_INVENTORY` | `registerInventoryRejected` | `InventoryReservationRejected` | `REJECTED` | Ninguno; no se solicita pago. |
+| `PENDING_PAYMENT` | `registerPaymentAuthorized` | `PaymentAuthorized` | `CONFIRMED` | Ninguno. |
+| `PENDING_PAYMENT` | `registerPaymentRejected` | `PaymentAuthorizationRejected` | `CANCELLATION_PENDING` | Solicitar liberar la reserva (compensación). |
+| `CANCELLATION_PENDING` | `registerInventoryReleased` | `InventoryReservationReleased` | `CANCELLED` | Ninguno. |
 
-Las transiciones fuera de esta tabla se rechazan como inválidas o duplicadas, según el caso. Una entrega duplicada del mismo evento no debería crear otro cambio; un resultado contradictorio o fuera de orden merece registro y tratamiento explícito, no una transición silenciosa.
+`REJECTED`, `CONFIRMED` y `CANCELLED` son estados terminales: ningún comando los modifica.
+
+El flujo de cada pedido registra en su historial los resultados que recibe de Inventario y Pagos; el nuevo estado se deriva de ese evento. Por eso, en esta versión no existen los eventos `OrderRejected`, `OrderConfirmed`, `OrderCancellationRequested` ni `OrderCancelled` del catálogo inicial: repetirían la misma información con otro nombre. Si en la fase 3 algún consumidor necesita un hecho propio de Pedidos (por ejemplo, para no depender de los nombres de eventos de Inventario), se añadirán y se justificará aquí.
+
+El agregado no envía comandos a otros módulos. La columna “Paso siguiente” describe lo que hará la capa de aplicación al leer los eventos nuevos.
+
+## Resultados repetidos o fuera de orden
+
+**Decisión:** el agregado rechaza cualquier resultado que no corresponda a su estado actual, incluido un resultado repetido. Por ejemplo, un segundo `registerPaymentAuthorized` sobre un pedido `CONFIRMED` lanza `InvalidOrderTransitionError`, igual que un `registerPaymentAuthorized` sobre un pedido `REJECTED`. La idempotencia frente a entregas duplicadas se resolverá en los consumidores, en la fase 6.
+
+Motivos:
+
+- **Desde el estado no se distingue un duplicado de una contradicción.** Un `PaymentAuthorized` sobre un pedido confirmado puede ser la misma entrega repetida o una segunda autorización distinta. Lo que identifica una entrega es su `messageId`, que pertenece al mensaje y no al estado de negocio del pedido.
+- **El agregado sigue siendo estricto y fácil de probar.** Cada comando tiene un único estado de origen válido. Aceptar en silencio algunas transiciones repetidas mezclaría reglas de negocio con detalles de transporte.
+- **La deduplicación debe ser atómica con el efecto.** Registrar que un mensaje ya se procesó y guardar los eventos que produjo tiene que ocurrir en la misma transacción. Eso solo se puede garantizar con persistencia (fases 5 y 6), no en un agregado en memoria.
+
+Consecuencia hasta la fase 6: si un mismo mensaje se entrega dos veces, la segunda entrega produce un error en lugar de ignorarse. Es aceptable mientras el transporte sea local y no reintente. Al implementar los consumidores, cada uno guardará los `messageId` procesados y descartará los repetidos antes de llamar al agregado; un error del agregado pasará a indicar una contradicción real, no un duplicado.
+
+Al reconstruir con `fromHistory`, un historial con resultados contradictorios (por ejemplo, `InventoryReserved` seguido de `InventoryReservationRejected`) lanza `InvalidOrderHistoryError`: los eventos persistidos no son coherentes y no deben aplicarse en silencio.
 
 ## Correlación, causalidad e idempotencia
 
@@ -131,7 +151,7 @@ La identidad de la solicitud de pago y de la reserva debe ser estable a través 
 2. ¿La vista pública debería distinguir `PENDING_INVENTORY`, `PENDING_PAYMENT` y `CANCELLATION_PENDING`, o mostrar un estado más simple?
 3. La decisión de dominio es que una reserva multi-SKU sea todo-o-nada. ¿Qué estrategia de concurrencia quieres estudiar primero en la base de datos: actualización condicional, bloqueo pesimista o control optimista?
 4. ¿Quieres persistir Event Sourcing para Pedidos desde la primera versión, manteniendo Inventario y Pagos como módulos con almacenamiento relacional convencional hasta estudiar sus garantías?
-|
+
 Estas decisiones determinan límites y contratos. No conviene resolverlas accidentalmente dentro de los handlers.
 
 ## Escenario de concurrencia que validaremos

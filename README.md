@@ -2,7 +2,21 @@
 
 Backend modular para gestionar pedidos, reservas de inventario y autorización de pagos simulada. El proyecto explora decisiones de arquitectura con NestJS y TypeScript mediante un flujo acotado y verificable.
 
-> **Estado:** en desarrollo. El repositorio parte del scaffold de NestJS; el flujo de negocio y sus decisiones iniciales están documentados, y la implementación se construirá por etapas.
+> **Estado:** en desarrollo. El modelo de dominio del pedido está implementado y probado sin infraestructura. Los módulos NestJS, la persistencia de eventos y las proyecciones todavía no existen.
+
+## Implementado
+
+El agregado `OrderAggregate` (`src/orders/domain/order.aggregate.ts`) modela el ciclo de vida completo de un pedido:
+
+- Creación con validación: al menos un ítem, sin SKU repetidos y con cantidades enteras positivas.
+- Resultado de la reserva de inventario: aceptada (`PENDING_PAYMENT`) o rechazada (`REJECTED`).
+- Resultado de la autorización de pago: autorizada (`CONFIRMED`) o rechazada (`CANCELLATION_PENDING`).
+- Compensación: al liberarse la reserva, el pedido pasa a `CANCELLED`. Solo se acepta la liberación de la reserva que tiene el pedido.
+- Reconstrucción del estado a partir del historial de eventos (`fromHistory`), con validación de versión, orden y coherencia de los eventos.
+
+Cada cambio de estado se registra como un evento con identidad, versión y fecha. Las transiciones no permitidas lanzan un error en lugar de ignorarse. El agregado no depende de NestJS, de la base de datos ni del transporte; las pruebas están en `test/orders/order.aggregate.spec.ts`.
+
+Las transiciones y la decisión sobre resultados repetidos están documentadas en el [modelo de dominio](docs/02-modelo-de-dominio.md).
 
 ## Alcance
 
@@ -44,7 +58,7 @@ pnpm install
 pnpm run start:dev
 ```
 
-Comandos disponibles en el scaffold actual:
+Comandos disponibles:
 
 ```bash
 pnpm run build
