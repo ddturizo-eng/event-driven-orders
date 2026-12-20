@@ -26,7 +26,9 @@ export type OrderStatus =
   | 'PENDING_INVENTORY'
   | 'PENDING_PAYMENT'
   | 'CONFIRMED'
-  | 'REJECTED';
+  | 'REJECTED'
+  | 'CANCELLATION_PENDING'
+  | 'CANCELLED';
 
 /** Motivos de negocio por los que Inventario puede rechazar una reserva. */
 export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
@@ -34,6 +36,14 @@ export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
 const inventoryRejectionCodes = new Set<InventoryRejectionCode>([
   'INSUFFICIENT_STOCK',
   'UNKNOWN_SKU',
+]);
+
+/** Motivos de negocio por los que Pagos puede rechazar la autorización simulada. */
+export type PaymentRejectionCode = 'INSUFFICIENT_FUNDS' | 'PAYMENT_DECLINED';
+
+const paymentRejectionCodes = new Set<PaymentRejectionCode>([
+  'INSUFFICIENT_FUNDS',
+  'PAYMENT_DECLINED',
 ]);
 
 /** Metadatos que comparten todos los eventos del pedido. */
@@ -93,12 +103,42 @@ export type PaymentAuthorized = Readonly<
   }
 >;
 
+/**
+ * Registra que Pagos rechazó la autorización simulada del pedido.
+ *
+ * @remarks
+ * La reserva de inventario sigue vigente: el pedido queda pendiente de que
+ * Inventario la libere antes de considerarse cancelado.
+ */
+export type PaymentAuthorizationRejected = Readonly<
+  EventMetadata & {
+    type: 'PaymentAuthorizationRejected';
+    reasonCode: PaymentRejectionCode;
+  }
+>;
+
+/**
+ * Registra que Inventario liberó la reserva del pedido.
+ *
+ * @remarks
+ * Cierra la compensación iniciada por el rechazo del pago: la reserva no se
+ * borra del historial, se registra un hecho posterior que la revierte.
+ */
+export type InventoryReservationReleased = Readonly<
+  EventMetadata & {
+    type: 'InventoryReservationReleased';
+    reservationId: string;
+  }
+>;
+
 /** Eventos de dominio que el agregado de Pedido soporta actualmente. */
 export type OrderEvent =
   | OrderPlaced
   | InventoryReserved
   | InventoryReservationRejected
-  | PaymentAuthorized;
+  | PaymentAuthorized
+  | PaymentAuthorizationRejected
+  | InventoryReservationReleased;
 
 /**
  * Aplica `Omit` a cada miembro de la unión por separado.
@@ -384,6 +424,68 @@ export class OrderAggregate {
   }
 
   /**
+   * Registro en el pedido que Pagos rechazó la autorización e inicio la cancelación.
+   *
+   * @param reasonCode - Motivo de negocio devuelto por Pagos.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera respuesta de Pagos.
+   * @throws {InvalidOrderError} Si el motivo no es uno de los códigos conocidos.
+   *
+   * @remarks
+   * El pedido conserva su `reservationId`: la aplicación lo necesita para
+   * pedir a Inventario que libere la reserva (compensación).
+   */
+  registerPaymentRejected(
+    reasonCode: PaymentRejectionCode,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('PENDING_PAYMENT');
+
+    if (!paymentRejectionCodes.has(reasonCode)) {
+      throw new InvalidOrderError('Unknown payment rejection reason code');
+    }
+
+    this.record(
+      {
+        type: 'PaymentAuthorizationRejected',
+        reasonCode,
+      },
+      dependencies,
+    );
+  }
+
+  /**
+   * Registro que Inventario liberó la reserva y cancelo el pedido.
+   *
+   * @param reservationId - Identificador de la reserva liberada por Inventario.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera la liberación de su reserva.
+   * @throws {InvalidOrderError} Si la reserva liberada no es la que tiene el pedido.
+   */
+  registerInventoryReleased(
+    reservationId: string,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('CANCELLATION_PENDING');
+
+    const releasedReservationId = reservationId.trim();
+
+    if (releasedReservationId !== this.reservationId) {
+      throw new InvalidOrderError(
+        `Released reservation ${releasedReservationId} does not match ${this.reservationId}`,
+      );
+    }
+
+    this.record(
+      {
+        type: 'InventoryReservationReleased',
+        reservationId: releasedReservationId,
+      },
+      dependencies,
+    );
+  }
+
+  /**
    * Devuelve y limpia los eventos generados desde la creación o llamada anterior.
    *
    * @remarks
@@ -530,6 +632,62 @@ export class OrderAggregate {
         this.state = {
           ...state,
           status: 'CONFIRMED',
+        };
+        break;
+      }
+
+      case 'PaymentAuthorizationRejected': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'PENDING_PAYMENT') {
+          throw new InvalidOrderHistoryError(
+            'Payment can only be rejected while the order awaits payment',
+          );
+        }
+
+        if (!paymentRejectionCodes.has(event.reasonCode)) {
+          throw new InvalidOrderHistoryError(
+            'Payment rejection event has an unknown reason code',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'CANCELLATION_PENDING',
+        };
+        break;
+      }
+
+      case 'InventoryReservationReleased': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'CANCELLATION_PENDING') {
+          throw new InvalidOrderHistoryError(
+            'Inventory can only be released while the order awaits cancellation',
+          );
+        }
+
+        if (event.reservationId.trim() !== state.reservationId) {
+          throw new InvalidOrderHistoryError(
+            'Released reservation does not match the reserved one',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'CANCELLED',
         };
         break;
       }

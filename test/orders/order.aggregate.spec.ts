@@ -4,10 +4,13 @@ import {
   InvalidOrderHistoryError,
   InvalidOrderTransitionError,
   InventoryReservationRejected,
+  InventoryReservationReleased,
   InventoryReserved,
   OrderAggregate,
   OrderPlaced,
   OrderDependencies,
+  PaymentAuthorizationRejected,
+  PaymentRejectionCode,
   PlaceOrderCommand,
 } from '../../src/orders/domain/order.aggregate.js';
 
@@ -35,6 +38,15 @@ function createPlaceOrderCommand(): PlaceOrderCommand {
 
 function createOrder(dependencies: OrderDependencies): OrderAggregate {
   return OrderAggregate.place(createPlaceOrderCommand(), dependencies);
+}
+
+function createOrderAwaitingCancellation(
+  dependencies: OrderDependencies,
+): OrderAggregate {
+  const order = createOrder(dependencies);
+  order.registerInventoryReserved('reservation-1', dependencies);
+  order.registerPaymentRejected('INSUFFICIENT_FUNDS', dependencies);
+  return order;
 }
 
 describe('OrderAggregate', () => {
@@ -158,6 +170,168 @@ describe('OrderAggregate', () => {
     expect(rebuiltOrder.reservationId).toBe('reservation-1');
     expect(rebuiltOrder.version).toBe(3);
     expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
+  it('starts the cancellation when payment is rejected after the reservation', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+
+    order.registerPaymentRejected('INSUFFICIENT_FUNDS', dependencies);
+
+    expect(order.status).toBe('CANCELLATION_PENDING');
+    expect(order.version).toBe(3);
+    expect(order.reservationId).toBe('reservation-1');
+    expect(order.pullEvents().map((event) => event.type)).toEqual([
+      'OrderPlaced',
+      'InventoryReserved',
+      'PaymentAuthorizationRejected',
+    ]);
+  });
+
+  it('does not reject payment while the order awaits inventory', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+
+    expect(() =>
+      order.registerPaymentRejected('PAYMENT_DECLINED', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('PENDING_INVENTORY');
+  });
+
+  it('does not reject payment for an order that is already confirmed', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    order.registerPaymentAuthorized('authorization-1', dependencies);
+
+    expect(() =>
+      order.registerPaymentRejected('PAYMENT_DECLINED', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('CONFIRMED');
+  });
+
+  it('rebuilds an order awaiting cancellation from its event history', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    order.registerPaymentRejected('INSUFFICIENT_FUNDS', dependencies);
+    const history = order.pullEvents();
+
+    const rebuiltOrder = OrderAggregate.fromHistory('order-1', history);
+
+    expect(rebuiltOrder.status).toBe('CANCELLATION_PENDING');
+    expect(rebuiltOrder.reservationId).toBe('reservation-1');
+    expect(rebuiltOrder.version).toBe(3);
+    expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
+  it('rejects a history with an unknown payment rejection reason code', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    const corruptedEvent: PaymentAuthorizationRejected = {
+      type: 'PaymentAuthorizationRejected',
+      eventId: 'event-3',
+      orderId: 'order-1',
+      version: 3,
+      occurredAt: fixedTime.toISOString(),
+      reasonCode: 'CARD_EXPLODED' as PaymentRejectionCode,
+    };
+
+    expect(() =>
+      OrderAggregate.fromHistory('order-1', [
+        ...order.pullEvents(),
+        corruptedEvent,
+      ]),
+    ).toThrow(InvalidOrderHistoryError);
+  });
+
+  it('cancels the order when inventory releases the reservation', () => {
+    const dependencies = createDependencies();
+    const order = createOrderAwaitingCancellation(dependencies);
+
+    order.registerInventoryReleased('reservation-1', dependencies);
+
+    expect(order.status).toBe('CANCELLED');
+    expect(order.version).toBe(4);
+    expect(order.pullEvents().map((event) => event.type)).toEqual([
+      'OrderPlaced',
+      'InventoryReserved',
+      'PaymentAuthorizationRejected',
+      'InventoryReservationReleased',
+    ]);
+  });
+
+  it('does not release the reservation while the order awaits payment', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+
+    expect(() =>
+      order.registerInventoryReleased('reservation-1', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('PENDING_PAYMENT');
+  });
+
+  it('does not release a reservation different from the reserved one', () => {
+    const dependencies = createDependencies();
+    const order = createOrderAwaitingCancellation(dependencies);
+
+    expect(() =>
+      order.registerInventoryReleased('reservation-2', dependencies),
+    ).toThrow(InvalidOrderError);
+    expect(order.status).toBe('CANCELLATION_PENDING');
+  });
+
+  it('does not confirm or release again an order that is already cancelled', () => {
+    const dependencies = createDependencies();
+    const order = createOrderAwaitingCancellation(dependencies);
+    order.registerInventoryReleased('reservation-1', dependencies);
+
+    expect(() =>
+      order.registerPaymentAuthorized('authorization-1', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(() =>
+      order.registerInventoryReleased('reservation-1', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('CANCELLED');
+    expect(order.version).toBe(4);
+  });
+
+  it('rebuilds a cancelled order from its event history', () => {
+    const dependencies = createDependencies();
+    const order = createOrderAwaitingCancellation(dependencies);
+    order.registerInventoryReleased('reservation-1', dependencies);
+    const history = order.pullEvents();
+
+    const rebuiltOrder = OrderAggregate.fromHistory('order-1', history);
+
+    expect(history).toHaveLength(4);
+    expect(rebuiltOrder.status).toBe('CANCELLED');
+    expect(rebuiltOrder.reservationId).toBe('reservation-1');
+    expect(rebuiltOrder.version).toBe(4);
+    expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
+  it('rejects a history that releases a different reservation', () => {
+    const dependencies = createDependencies();
+    const order = createOrderAwaitingCancellation(dependencies);
+    const mismatchedRelease: InventoryReservationReleased = {
+      type: 'InventoryReservationReleased',
+      eventId: 'event-4',
+      orderId: 'order-1',
+      version: 4,
+      occurredAt: fixedTime.toISOString(),
+      reservationId: 'reservation-2',
+    };
+
+    expect(() =>
+      OrderAggregate.fromHistory('order-1', [
+        ...order.pullEvents(),
+        mismatchedRelease,
+      ]),
+    ).toThrow(InvalidOrderHistoryError);
   });
 
   it('rebuilds the current state from a valid event history', () => {
