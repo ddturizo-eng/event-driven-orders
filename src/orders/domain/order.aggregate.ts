@@ -27,7 +27,8 @@ export type OrderStatus =
   | 'PENDING_PAYMENT'
   | 'CONFIRMED'
   | 'REJECTED'
-  | 'CANCELLATION_PENDING';
+  | 'CANCELLATION_PENDING'
+  | 'CANCELLED';
 
 /** Motivos de negocio por los que Inventario puede rechazar una reserva. */
 export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
@@ -116,13 +117,28 @@ export type PaymentAuthorizationRejected = Readonly<
   }
 >;
 
+/**
+ * Registra que Inventario liberó la reserva del pedido.
+ *
+ * @remarks
+ * Cierra la compensación iniciada por el rechazo del pago: la reserva no se
+ * borra del historial, se registra un hecho posterior que la revierte.
+ */
+export type InventoryReservationReleased = Readonly<
+  EventMetadata & {
+    type: 'InventoryReservationReleased';
+    reservationId: string;
+  }
+>;
+
 /** Eventos de dominio que el agregado de Pedido soporta actualmente. */
 export type OrderEvent =
   | OrderPlaced
   | InventoryReserved
   | InventoryReservationRejected
   | PaymentAuthorized
-  | PaymentAuthorizationRejected;
+  | PaymentAuthorizationRejected
+  | InventoryReservationReleased;
 
 /**
  * Aplica `Omit` a cada miembro de la unión por separado.
@@ -439,6 +455,37 @@ export class OrderAggregate {
   }
 
   /**
+   * Registro que Inventario liberó la reserva y cancelo el pedido.
+   *
+   * @param reservationId - Identificador de la reserva liberada por Inventario.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera la liberación de su reserva.
+   * @throws {InvalidOrderError} Si la reserva liberada no es la que tiene el pedido.
+   */
+  registerInventoryReleased(
+    reservationId: string,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('CANCELLATION_PENDING');
+
+    const releasedReservationId = reservationId.trim();
+
+    if (releasedReservationId !== this.reservationId) {
+      throw new InvalidOrderError(
+        `Released reservation ${releasedReservationId} does not match ${this.reservationId}`,
+      );
+    }
+
+    this.record(
+      {
+        type: 'InventoryReservationReleased',
+        reservationId: releasedReservationId,
+      },
+      dependencies,
+    );
+  }
+
+  /**
    * Devuelve y limpia los eventos generados desde la creación o llamada anterior.
    *
    * @remarks
@@ -613,6 +660,34 @@ export class OrderAggregate {
         this.state = {
           ...state,
           status: 'CANCELLATION_PENDING',
+        };
+        break;
+      }
+
+      case 'InventoryReservationReleased': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'CANCELLATION_PENDING') {
+          throw new InvalidOrderHistoryError(
+            'Inventory can only be released while the order awaits cancellation',
+          );
+        }
+
+        if (event.reservationId.trim() !== state.reservationId) {
+          throw new InvalidOrderHistoryError(
+            'Released reservation does not match the reserved one',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'CANCELLED',
         };
         break;
       }
