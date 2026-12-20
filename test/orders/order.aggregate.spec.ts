@@ -103,6 +103,63 @@ describe('OrderAggregate', () => {
     ).toThrow(InvalidOrderTransitionError);
   });
 
+  it('confirms the order when payment is authorized after the reservation', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+
+    order.registerPaymentAuthorized('authorization-1', dependencies);
+
+    expect(order.status).toBe('CONFIRMED');
+    expect(order.version).toBe(3);
+    expect(order.pullEvents().map((event) => event.type)).toEqual([
+      'OrderPlaced',
+      'InventoryReserved',
+      'PaymentAuthorized',
+    ]);
+  });
+
+  it('does not authorize payment while the order awaits inventory', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+
+    expect(() =>
+      order.registerPaymentAuthorized('authorization-1', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('PENDING_INVENTORY');
+  });
+
+  it('does not confirm an order that inventory already rejected', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryRejected('INSUFFICIENT_STOCK', dependencies);
+
+    expect(() =>
+      order.registerPaymentAuthorized('authorization-1', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('REJECTED');
+  });
+
+  it('rebuilds a confirmed order from its event history', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    order.registerPaymentAuthorized('authorization-1', dependencies);
+    const history = order.pullEvents();
+
+    const rebuiltOrder = OrderAggregate.fromHistory('order-1', history);
+
+    expect(history.map((event) => event.type)).toEqual([
+      'OrderPlaced',
+      'InventoryReserved',
+      'PaymentAuthorized',
+    ]);
+    expect(rebuiltOrder.status).toBe('CONFIRMED');
+    expect(rebuiltOrder.reservationId).toBe('reservation-1');
+    expect(rebuiltOrder.version).toBe(3);
+    expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
   it('rebuilds the current state from a valid event history', () => {
     const dependencies = createDependencies();
     const order = createOrder(dependencies);

@@ -25,6 +25,7 @@ export type OrderItem = Readonly<{
 export type OrderStatus =
   | 'PENDING_INVENTORY'
   | 'PENDING_PAYMENT'
+  | 'CONFIRMED'
   | 'REJECTED';
 
 /** Motivos de negocio por los que Inventario puede rechazar una reserva. */
@@ -79,11 +80,25 @@ export type InventoryReservationRejected = Readonly<
   }
 >;
 
+/**
+ * Registra que Pagos autorizó el pago simulado del pedido.
+ *
+ * @remarks
+ * Con la reserva ya aceptada, este hecho basta para confirmar el pedido.
+ */
+export type PaymentAuthorized = Readonly<
+  EventMetadata & {
+    type: 'PaymentAuthorized';
+    authorizationId: string;
+  }
+>;
+
 /** Eventos de dominio que el agregado de Pedido soporta actualmente. */
 export type OrderEvent =
   | OrderPlaced
   | InventoryReserved
-  | InventoryReservationRejected;
+  | InventoryReservationRejected
+  | PaymentAuthorized;
 
 /**
  * Aplica `Omit` a cada miembro de la unión por separado.
@@ -342,6 +357,33 @@ export class OrderAggregate {
   }
 
   /**
+   * Registro en el pedido que Pagos autorizó el pago y lo confirmo.
+   *
+   * @param authorizationId - Identificador de la autorización emitida por Pagos.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera respuesta de Pagos.
+   * @throws {InvalidOrderError} Si el identificador de la autorización está vacío.
+   */
+  registerPaymentAuthorized(
+    authorizationId: string,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('PENDING_PAYMENT');
+
+    if (!authorizationId.trim()) {
+      throw new InvalidOrderError('Authorization ID is required');
+    }
+
+    this.record(
+      {
+        type: 'PaymentAuthorized',
+        authorizationId: authorizationId.trim(),
+      },
+      dependencies,
+    );
+  }
+
+  /**
    * Devuelve y limpia los eventos generados desde la creación o llamada anterior.
    *
    * @remarks
@@ -460,6 +502,34 @@ export class OrderAggregate {
         this.state = {
           ...state,
           status: 'REJECTED',
+        };
+        break;
+      }
+
+      case 'PaymentAuthorized': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'PENDING_PAYMENT') {
+          throw new InvalidOrderHistoryError(
+            'Payment can only be authorized while the order awaits payment',
+          );
+        }
+
+        if (!event.authorizationId.trim()) {
+          throw new InvalidOrderHistoryError(
+            'PaymentAuthorized requires an authorization ID',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'CONFIRMED',
         };
         break;
       }
