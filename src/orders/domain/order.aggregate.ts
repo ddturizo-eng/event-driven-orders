@@ -26,7 +26,8 @@ export type OrderStatus =
   | 'PENDING_INVENTORY'
   | 'PENDING_PAYMENT'
   | 'CONFIRMED'
-  | 'REJECTED';
+  | 'REJECTED'
+  | 'CANCELLATION_PENDING';
 
 /** Motivos de negocio por los que Inventario puede rechazar una reserva. */
 export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
@@ -34,6 +35,14 @@ export type InventoryRejectionCode = 'INSUFFICIENT_STOCK' | 'UNKNOWN_SKU';
 const inventoryRejectionCodes = new Set<InventoryRejectionCode>([
   'INSUFFICIENT_STOCK',
   'UNKNOWN_SKU',
+]);
+
+/** Motivos de negocio por los que Pagos puede rechazar la autorización simulada. */
+export type PaymentRejectionCode = 'INSUFFICIENT_FUNDS' | 'PAYMENT_DECLINED';
+
+const paymentRejectionCodes = new Set<PaymentRejectionCode>([
+  'INSUFFICIENT_FUNDS',
+  'PAYMENT_DECLINED',
 ]);
 
 /** Metadatos que comparten todos los eventos del pedido. */
@@ -93,12 +102,27 @@ export type PaymentAuthorized = Readonly<
   }
 >;
 
+/**
+ * Registra que Pagos rechazó la autorización simulada del pedido.
+ *
+ * @remarks
+ * La reserva de inventario sigue vigente: el pedido queda pendiente de que
+ * Inventario la libere antes de considerarse cancelado.
+ */
+export type PaymentAuthorizationRejected = Readonly<
+  EventMetadata & {
+    type: 'PaymentAuthorizationRejected';
+    reasonCode: PaymentRejectionCode;
+  }
+>;
+
 /** Eventos de dominio que el agregado de Pedido soporta actualmente. */
 export type OrderEvent =
   | OrderPlaced
   | InventoryReserved
   | InventoryReservationRejected
-  | PaymentAuthorized;
+  | PaymentAuthorized
+  | PaymentAuthorizationRejected;
 
 /**
  * Aplica `Omit` a cada miembro de la unión por separado.
@@ -384,6 +408,37 @@ export class OrderAggregate {
   }
 
   /**
+   * Registro en el pedido que Pagos rechazó la autorización e inicio la cancelación.
+   *
+   * @param reasonCode - Motivo de negocio devuelto por Pagos.
+   * @param dependencies - Reloj y generador de identificadores proporcionados por la aplicación.
+   * @throws {InvalidOrderTransitionError} Si el pedido no espera respuesta de Pagos.
+   * @throws {InvalidOrderError} Si el motivo no es uno de los códigos conocidos.
+   *
+   * @remarks
+   * El pedido conserva su `reservationId`: la aplicación lo necesita para
+   * pedir a Inventario que libere la reserva (compensación).
+   */
+  registerPaymentRejected(
+    reasonCode: PaymentRejectionCode,
+    dependencies: OrderDependencies,
+  ): void {
+    this.ensureStatus('PENDING_PAYMENT');
+
+    if (!paymentRejectionCodes.has(reasonCode)) {
+      throw new InvalidOrderError('Unknown payment rejection reason code');
+    }
+
+    this.record(
+      {
+        type: 'PaymentAuthorizationRejected',
+        reasonCode,
+      },
+      dependencies,
+    );
+  }
+
+  /**
    * Devuelve y limpia los eventos generados desde la creación o llamada anterior.
    *
    * @remarks
@@ -530,6 +585,34 @@ export class OrderAggregate {
         this.state = {
           ...state,
           status: 'CONFIRMED',
+        };
+        break;
+      }
+
+      case 'PaymentAuthorizationRejected': {
+        const state = this.state;
+
+        if (state === null) {
+          throw new InvalidOrderHistoryError(
+            'Order history must begin with OrderPlaced',
+          );
+        }
+
+        if (state.status !== 'PENDING_PAYMENT') {
+          throw new InvalidOrderHistoryError(
+            'Payment can only be rejected while the order awaits payment',
+          );
+        }
+
+        if (!paymentRejectionCodes.has(event.reasonCode)) {
+          throw new InvalidOrderHistoryError(
+            'Payment rejection event has an unknown reason code',
+          );
+        }
+
+        this.state = {
+          ...state,
+          status: 'CANCELLATION_PENDING',
         };
         break;
       }

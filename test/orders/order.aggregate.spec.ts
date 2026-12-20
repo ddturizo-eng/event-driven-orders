@@ -8,6 +8,8 @@ import {
   OrderAggregate,
   OrderPlaced,
   OrderDependencies,
+  PaymentAuthorizationRejected,
+  PaymentRejectionCode,
   PlaceOrderCommand,
 } from '../../src/orders/domain/order.aggregate.js';
 
@@ -158,6 +160,81 @@ describe('OrderAggregate', () => {
     expect(rebuiltOrder.reservationId).toBe('reservation-1');
     expect(rebuiltOrder.version).toBe(3);
     expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
+  it('starts the cancellation when payment is rejected after the reservation', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+
+    order.registerPaymentRejected('INSUFFICIENT_FUNDS', dependencies);
+
+    expect(order.status).toBe('CANCELLATION_PENDING');
+    expect(order.version).toBe(3);
+    expect(order.reservationId).toBe('reservation-1');
+    expect(order.pullEvents().map((event) => event.type)).toEqual([
+      'OrderPlaced',
+      'InventoryReserved',
+      'PaymentAuthorizationRejected',
+    ]);
+  });
+
+  it('does not reject payment while the order awaits inventory', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+
+    expect(() =>
+      order.registerPaymentRejected('PAYMENT_DECLINED', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('PENDING_INVENTORY');
+  });
+
+  it('does not reject payment for an order that is already confirmed', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    order.registerPaymentAuthorized('authorization-1', dependencies);
+
+    expect(() =>
+      order.registerPaymentRejected('PAYMENT_DECLINED', dependencies),
+    ).toThrow(InvalidOrderTransitionError);
+    expect(order.status).toBe('CONFIRMED');
+  });
+
+  it('rebuilds an order awaiting cancellation from its event history', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    order.registerPaymentRejected('INSUFFICIENT_FUNDS', dependencies);
+    const history = order.pullEvents();
+
+    const rebuiltOrder = OrderAggregate.fromHistory('order-1', history);
+
+    expect(rebuiltOrder.status).toBe('CANCELLATION_PENDING');
+    expect(rebuiltOrder.reservationId).toBe('reservation-1');
+    expect(rebuiltOrder.version).toBe(3);
+    expect(rebuiltOrder.pullEvents()).toEqual([]);
+  });
+
+  it('rejects a history with an unknown payment rejection reason code', () => {
+    const dependencies = createDependencies();
+    const order = createOrder(dependencies);
+    order.registerInventoryReserved('reservation-1', dependencies);
+    const corruptedEvent: PaymentAuthorizationRejected = {
+      type: 'PaymentAuthorizationRejected',
+      eventId: 'event-3',
+      orderId: 'order-1',
+      version: 3,
+      occurredAt: fixedTime.toISOString(),
+      reasonCode: 'CARD_EXPLODED' as PaymentRejectionCode,
+    };
+
+    expect(() =>
+      OrderAggregate.fromHistory('order-1', [
+        ...order.pullEvents(),
+        corruptedEvent,
+      ]),
+    ).toThrow(InvalidOrderHistoryError);
   });
 
   it('rebuilds the current state from a valid event history', () => {
